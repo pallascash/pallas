@@ -5,7 +5,7 @@ Pallas is a Zcash fork chain with Zcash Shielded Assets (OrchardZSA) live from h
 - Website: https://pallas.cash
 - X: https://x.com/pallascash
 
-This repository holds the app (`server.js`): the site, the block explorer, the API, the Solana bridge and the faucet. The app also supervises a full node (`zebrad`) as a child process.
+This repository holds the app (`server.js`): the site, the block explorer, the API, the Solana bridge and the holder vote. The app also supervises a full node (`zebrad`) as a child process.
 
 ## Network
 
@@ -79,11 +79,19 @@ Optional (defaults in `config.js`):
 
 ## Bridge
 
-In: `POST /api/bridge/deposit` returns the vault token account (one per mint, owned by the bridge wallet) and a one time memo. The vault is watched by websocket plus polling at `finalized`. The first deposit of a mint creates its ZSA asset (`spl:<mint>` description, with a fresh issuance key stored first).
+**In.** The user connects Phantom on `/bridge` and signs one Solana transaction: wrap SOL, send it to the vault token account (one per mint, owned by the bridge wallet) with a one time deposit id in a memo. The vault is watched by websocket plus polling at `finalized`. Once final, the chain issues the same amount as a ZSA asset (`spl:<mint>` description) into that wallet's shielded account.
 
-Out: burn on chain with an OP_RETURN output `BRG1 + 32 byte Solana pubkey` in the same transaction. The payout is sent once the burn is 10 blocks deep, with a unique index on the burn txid; every payout is simulated, and retries use a fresh blockhash and check earlier signatures first.
+**Private send.** The user signs a plain message in Phantom (`Pallas: send <amount> SOL privately to <wallet>`, with a one time nonce). The app checks the signature and balance and moves the note on chain with an OrchardZSA transfer to the receiver's shielded account.
 
-Invariant every block: `getassetstate` supply equals the vault balance, otherwise that mint pauses.
+**Withdraw.** The user signs `Pallas: withdraw <amount> SOL to <wallet>`. The asset is burned on chain (ZIP 226). Once the burn is 10 blocks deep the vault pays plain SOL to the wallet; every payout is simulated first, keyed by the burn txid so it can never pay twice, and retries check earlier signatures first.
+
+**Privacy of the relayer.** Wallets are stored only as an HMAC under a secret held by the operator. Balances are kept as separate entries with no shared id, no timestamp and no counterparty, so nothing ties a sender to a receiver. Payout addresses are deleted once paid, signature nonces expire after 10 minutes, and balance lookups never put an address in a URL.
+
+**Invariant.** Every block, the vault balance on Solana must cover the asset's supply on chain plus withdrawals still being paid. Deposits not yet issued only add to the vault. If the vault ever falls short, that mint pauses.
+
+## Holder vote
+
+`/vote` lets $PALLAS holders vote on which asset bridges in next. A vote is a Phantom-signed message, weighted by the wallet's $PALLAS balance at the time it votes; one vote per wallet, changeable anytime.
 
 ## Building the binaries
 
