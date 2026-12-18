@@ -1,0 +1,217 @@
+diff --git a/src/commands.rs b/src/commands.rs
+index d052025..3330a74 100644
+--- a/src/commands.rs
++++ b/src/commands.rs
+@@ -19,6 +19,7 @@ mod test_orchard_zsa;
+ mod test_persistence_part1;
+ mod test_persistence_part2;
+ mod test_three_party;
++mod zsa;
+ 
+ use crate::commands::clean::CleanCmd;
+ use crate::commands::get_block_data::GetBlockDataCmd;
+@@ -28,6 +29,7 @@ use crate::commands::test_orchard_zsa::TestOrchardZSACmd;
+ use crate::commands::test_persistence_part1::TestPersistencePart1Cmd;
+ use crate::commands::test_persistence_part2::TestPersistencePart2Cmd;
+ use crate::commands::test_three_party::TestThreePartyCmd;
++use crate::commands::zsa::{ZsaBalanceCmd, ZsaBurnCmd, ZsaIssueCmd, ZsaTransferCmd};
+ use crate::config::AppConfig;
+ use abscissa_core::{Command, Configurable, FrameworkError, Runnable};
+ use std::path::PathBuf;
+@@ -46,6 +48,10 @@ pub enum AppCmd {
+     TestPersistencePart2(TestPersistencePart2Cmd),
+     Clean(CleanCmd),
+     GetBlockData(GetBlockDataCmd),
++    ZsaIssue(ZsaIssueCmd),
++    ZsaTransfer(ZsaTransferCmd),
++    ZsaBurn(ZsaBurnCmd),
++    ZsaBalance(ZsaBalanceCmd),
+ }
+ 
+ /// Entry point for the application. It needs to be a struct to allow using subcommands!
+diff --git a/src/components/rpc_client/reqwest.rs b/src/components/rpc_client/reqwest.rs
+index 3d26466..79f29ce 100644
+--- a/src/components/rpc_client/reqwest.rs
++++ b/src/components/rpc_client/reqwest.rs
+@@ -23,6 +23,22 @@ impl ReqwestRpcClient {
+         }
+     }
+ 
++    /// Height of the block holding this transaction, or None while it is still in the mempool.
++    pub fn tx_height(&self, txid: &TxId) -> Option<i64> {
++        let v: serde_json::Value = self
++            .request(&RpcRequest::new_with_params(
++                "getrawtransaction",
++                vec![ParamType::String(txid.to_string()), ParamType::Number(1)],
++            ))
++            .ok()?;
++        v.get("height").and_then(|h| h.as_i64()).filter(|h| *h >= 0)
++    }
++
++    fn request_raw(&self, request: &RpcRequest) -> Result<serde_json::Value, Box<dyn Error>> {
++        let text = self.client.post(&self.node_url).body(serde_json::to_string(request)?).send()?.text()?;
++        Ok(serde_json::from_str(&text)?)
++    }
++
+     fn request<T>(&self, request: &RpcRequest) -> Result<T, Box<dyn Error>>
+     where
+         T: DeserializeOwned,
+@@ -110,10 +126,14 @@ impl RpcClient for ReqwestRpcClient {
+         let mut tx_bytes = vec![];
+         tx.write(&mut tx_bytes).unwrap();
+ 
+-        let tx_hash: String = self.request(&RpcRequest::new_with_params(
++        let v: serde_json::Value = self.request_raw(&RpcRequest::new_with_params(
+             "sendrawtransaction",
+             vec![ParamType::String(hex::encode(tx_bytes))],
+         ))?;
++        let tx_hash: String = match v.get("result").and_then(|r| r.as_str()) {
++            Some(h) => h.to_string(),
++            None => return Err(format!("node refused: {}", v.get("error").map(|e| e.to_string()).unwrap_or_default()).into()),
++        };
+         let tx_hash_bytes: [u8; 32] = hex::decode(tx_hash).unwrap().as_slice().try_into().unwrap();
+         Ok(TxId::from_bytes(tx_hash_bytes))
+     }
+diff --git a/src/commands/zsa.rs b/src/commands/zsa.rs
+new file mode 100644
+index 0000000..9eb0ee1
+--- /dev/null
++++ b/src/commands/zsa.rs
+@@ -0,0 +1,137 @@
++//! Pallas bridge commands: issue, transfer, burn and balance for OrchardZSA assets.
++//! Each prints one JSON line on stdout so the app can read the result.
++
++use abscissa_core::{Command, Runnable};
++use nonempty::NonEmpty;
++use orchard::issuance::compute_asset_desc_hash;
++use orchard::keys::Scope::External;
++use orchard::note::AssetBase;
++
++use crate::components::db;
++use crate::components::rpc_client::reqwest::ReqwestRpcClient;
++use crate::components::transactions::{
++    create_burn_transaction, create_issue_transaction, create_transfer_transaction, sync,
++    sync_from_height,
++};
++use crate::components::wallet::Wallet;
++use crate::components::rpc_client::RpcClient;
++use zcash_primitives::transaction::Transaction;
++
++/// Sends the transaction to the node and waits until a mined block holds it, then syncs the wallet.
++fn send_and_confirm(c: &mut diesel::SqliteConnection, wallet: &mut Wallet, rpc: &mut ReqwestRpcClient, tx: Transaction) {
++    let txid = tx.txid();
++    rpc.send_transaction(tx).expect("node accepted the transaction");
++    let start = std::time::Instant::now();
++    loop {
++        std::thread::sleep(std::time::Duration::from_secs(3));
++        if rpc.tx_height(&txid).is_some() { break; }
++        if start.elapsed().as_secs() > 900 { panic!("sent but not mined within 15 minutes"); }
++    }
++    sync(c, wallet, rpc);
++}
++use crate::prelude::*;
++
++fn open() -> (diesel::SqliteConnection, ReqwestRpcClient, Wallet) {
++    let config = APP.config();
++    let mut c = db::open();
++    let mut rpc = ReqwestRpcClient::new(config.network.node_url());
++    let mut wallet = Wallet::new(&mut c, &config.wallet.seed_phrase);
++    sync_from_height(&mut c, config.chain.nu7_activation_height, &mut wallet, &mut rpc);
++    (c, rpc, wallet)
++}
++
++fn asset_from_hex(s: &str) -> AssetBase {
++    let bytes: [u8; 32] = hex::decode(s).expect("asset hex").try_into().expect("32 bytes");
++    Option::from(AssetBase::from_bytes(&bytes)).expect("valid asset base")
++}
++
++/// Issue `amount` of the asset named by `desc` to account `to`.
++#[derive(clap::Parser, Command, Debug)]
++pub struct ZsaIssueCmd {
++    #[arg(long)]
++    desc: String,
++    #[arg(long)]
++    amount: u64,
++    #[arg(long, default_value_t = 0)]
++    to: usize,
++}
++impl Runnable for ZsaIssueCmd {
++    fn run(&self) {
++        let (mut c, mut rpc, mut wallet) = open();
++        let hash = compute_asset_desc_hash(&NonEmpty::from_slice(self.desc.as_bytes()).unwrap());
++        let to = wallet.address_for_account(self.to, External);
++        let (tx, asset) = create_issue_transaction(to, self.amount, hash, true, &rpc, &mut wallet);
++        let txid = tx.txid().to_string();
++        send_and_confirm(&mut c, &mut wallet, &mut rpc, tx);
++        println!("{{\"txid\":\"{}\",\"asset\":\"{}\"}}", txid, hex::encode(asset.to_bytes()));
++    }
++}
++
++/// Send `amount` of `asset` privately from account `from` to account `to`.
++#[derive(clap::Parser, Command, Debug)]
++pub struct ZsaTransferCmd {
++    #[arg(long)]
++    asset: String,
++    #[arg(long)]
++    amount: u64,
++    #[arg(long)]
++    from: usize,
++    #[arg(long)]
++    to: usize,
++}
++impl Runnable for ZsaTransferCmd {
++    fn run(&self) {
++        let (mut c, mut rpc, mut wallet) = open();
++        let asset = asset_from_hex(&self.asset);
++        let from = wallet.address_for_account(self.from, External);
++        let to = wallet.address_for_account(self.to, External);
++        let tx = create_transfer_transaction(&mut c, from, to, self.amount, asset, &rpc, &mut wallet);
++        let txid = tx.txid().to_string();
++        send_and_confirm(&mut c, &mut wallet, &mut rpc, tx);
++        println!("{{\"txid\":\"{}\"}}", txid);
++    }
++}
++
++/// Burn `amount` of `asset` held by account `from`.
++#[derive(clap::Parser, Command, Debug)]
++pub struct ZsaBurnCmd {
++    #[arg(long)]
++    asset: String,
++    #[arg(long)]
++    amount: u64,
++    #[arg(long)]
++    from: usize,
++}
++impl Runnable for ZsaBurnCmd {
++    fn run(&self) {
++        let (mut c, mut rpc, mut wallet) = open();
++        let asset = asset_from_hex(&self.asset);
++        let from = wallet.address_for_account(self.from, External);
++        let tx = create_burn_transaction(&mut c, from, self.amount, asset, &rpc, &mut wallet);
++        let txid = tx.txid().to_string();
++        send_and_confirm(&mut c, &mut wallet, &mut rpc, tx);
++        println!("{{\"txid\":\"{}\"}}", txid);
++    }
++}
++
++/// Print the balance of `asset` for accounts 0..n.
++#[derive(clap::Parser, Command, Debug)]
++pub struct ZsaBalanceCmd {
++    #[arg(long)]
++    asset: String,
++    #[arg(long, default_value_t = 2)]
++    accounts: usize,
++}
++impl Runnable for ZsaBalanceCmd {
++    fn run(&self) {
++        let (mut c, _rpc, mut wallet) = open();
++        let asset = asset_from_hex(&self.asset);
++        let b: Vec<String> = (0..self.accounts)
++            .map(|i| {
++                let a = wallet.address_for_account(i, External);
++                wallet.balance(&mut c, a, asset).to_string()
++            })
++            .collect();
++        println!("{{\"balances\":[{}]}}", b.join(","));
++    }
++}

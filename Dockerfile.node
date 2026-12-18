@@ -1,0 +1,7 @@
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl libstdc++6 && rm -rf /var/lib/apt/lists/*
+COPY bin/zebrad /usr/local/bin/zebrad
+COPY node-config/ /etc/pallas/
+VOLUME /data
+EXPOSE 28233
+CMD ["sh", "-c", "zebrad -c /etc/pallas/node.toml start & sleep 8; curl -s -X POST 127.0.0.1:28232 -H 'content-type: application/json' -d \"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":1,\\\"method\\\":\\\"submitblock\\\",\\\"params\\\":[\\\"$(tr -d '[:space:]' < /etc/pallas/genesis.hex)\\\"]}\"; wait"]

@@ -1,0 +1,41 @@
+[mining]
+miner_address = "SET_YOUR_ADDRESS"
+internal_miner = false
+
+[network]
+network = "Testnet"
+listen_addr = "0.0.0.0:28233"
+initial_testnet_peers = ["seed.pallas.cash:28233"]
+
+[network.testnet_parameters]
+network_name = "Pallas"
+network_magic = [90, 83, 65, 49]
+genesis_hash = "06726a0ec95705caffc4d94ff89283c2087206d3567449a825395b7ab284df73"
+extend_funding_stream_addresses_as_required = true
+lockbox_disbursements = []
+pre_blossom_halving_interval = 4204800
+
+[network.testnet_parameters.activation_heights]
+BeforeOverwinter = 1
+Overwinter = 1
+Sapling = 1
+Blossom = 1
+Heartwood = 1
+Canopy = 1
+NU5 = 1
+NU6 = 1
+"NU6.1" = 1
+"NU6.2" = 1
+NU7 = 1
+
+[state]
+cache_dir = "/data/state"
+ephemeral = false
+
+[mempool]
+debug_enable_at_height = 0
+
+[rpc]
+listen_addr = "127.0.0.1:28232"
+enable_cookie_auth = false
+parallel_cpu_threads = 1

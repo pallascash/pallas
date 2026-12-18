@@ -1,0 +1,22 @@
+{
+  "name": "pallas",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@solana/spl-memo": "^0.3.1",
+    "@solana/spl-token": "^0.4.9",
+    "@solana/web3.js": "^1.98.0",
+    "bip39": "^3.1.2",
+    "bs58": "^6.0.0",
+    "express": "^4.21.2",
+    "mongodb": "^6.12.0",
+    "tar": "^7.4.3"
+  },
+  "license": "MIT"
+}

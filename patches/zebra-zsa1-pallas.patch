@@ -1,0 +1,71 @@
+diff --git a/zebra-chain/src/parameters/network_upgrade.rs b/zebra-chain/src/parameters/network_upgrade.rs
+index 5ad159a..d43605e 100644
+--- a/zebra-chain/src/parameters/network_upgrade.rs
++++ b/zebra-chain/src/parameters/network_upgrade.rs
+@@ -243,7 +243,7 @@ pub(crate) const CONSENSUS_BRANCH_IDS: &[(NetworkUpgrade, ConsensusBranchId)] =
+ const PRE_BLOSSOM_POW_TARGET_SPACING: i64 = 150;
+ 
+ /// The target block spacing after Blossom activation.
+-pub const POST_BLOSSOM_POW_TARGET_SPACING: u32 = 75;
++pub const POST_BLOSSOM_POW_TARGET_SPACING: u32 = 5;
+ 
+ /// The averaging window for difficulty threshold arithmetic mean calculations.
+ ///
+diff --git a/zebra-chain/src/transaction/unmined/zip317.rs b/zebra-chain/src/transaction/unmined/zip317.rs
+index 7e514a5..49d4a83 100644
+--- a/zebra-chain/src/transaction/unmined/zip317.rs
++++ b/zebra-chain/src/transaction/unmined/zip317.rs
+@@ -51,7 +51,7 @@ const MIN_BLOCK_PRODUCTION_SUBSTITUTE_FEE: i64 = 1;
+ ///
+ /// [alg-def]: https://zips.z.cash/zip-0317#recommended-algorithm-for-block-template-construction
+ /// [alg-impl]: https://github.com/zcashfoundation/zebra/blob/95e4d0973caac075b47589f6a05f9d744acd3db3/zebra-rpc/src/methods/get_block_template_rpcs/zip317.rs#L39
+-pub const BLOCK_UNPAID_ACTION_LIMIT: u32 = 0;
++pub const BLOCK_UNPAID_ACTION_LIMIT: u32 = 2_000;
+ 
+ /// The minimum fee per kilobyte for Zebra mempool transactions.
+ /// Also used as the minimum fee for a mempool transaction.
+@@ -195,6 +195,8 @@ pub fn mempool_checks(
+     if unpaid_actions > BLOCK_UNPAID_ACTION_LIMIT {
+         return Err(Error::UnpaidActions);
+     }
++    // Pallas: fee free transactions within the unpaid action limit are relayed and mined.
++    if unpaid_actions <= BLOCK_UNPAID_ACTION_LIMIT { let _ = (miner_fee, transaction_size); return Ok(()); }
+ 
+     // # Standard Rule
+     //
+diff --git a/zebra-chain/examples/mine_genesis.rs b/zebra-chain/examples/mine_genesis.rs
+new file mode 100644
+index 0000000..e7d2870
+--- /dev/null
++++ b/zebra-chain/examples/mine_genesis.rs
+@@ -0,0 +1,30 @@
++//! Mine a real Equihash solution for a genesis block whose header hash meets its own nBits target.
++use std::io::Cursor;
++use zebra_chain::block::{Block, Header};
++use zebra_chain::serialization::{ZcashDeserialize, ZcashSerialize};
++use zebra_chain::work::equihash::Solution;
++
++fn main() {
++    let hex_in = std::fs::read_to_string(std::env::args().nth(1).unwrap()).unwrap();
++    let bytes = hex::decode(hex_in.trim()).unwrap();
++    let mut block = Block::zcash_deserialize(Cursor::new(&bytes)).unwrap();
++    let target = block.header.difficulty_threshold.to_expanded().unwrap();
++    for attempt in 0u64.. {
++        let mut h: Header = (*block.header).clone();
++        let mut nonce = [0u8; 32];
++        nonce[..8].copy_from_slice(&attempt.to_le_bytes());
++        nonce[8..16].copy_from_slice(&std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos().to_le_bytes()[..8]);
++        h.nonce = nonce.into();
++        let solved = Solution::solve(h, || Ok(())).unwrap();
++        for s in solved.iter() {
++            if s.hash() <= target && s.solution.check(s).is_ok() {
++                block.header = std::sync::Arc::new(*s);
++                let mut out = Vec::new();
++                block.zcash_serialize(&mut out).unwrap();
++                println!("{}", hex::encode(out));
++                eprintln!("attempts {} hash {}", attempt + 1, s.hash());
++                return;
++            }
++        }
++    }
++}
